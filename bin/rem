@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+self="$0"
+while [ -L "$self" ]; do
+  dir="$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P)"
+  target="$(readlink "$self")"
+  case "$target" in
+    /*) self="$target" ;;
+    *) self="$dir/$target" ;;
+  esac
+done
+repo_root="$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd -P)"
+PYTHONPATH="$repo_root${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m rem "$@"

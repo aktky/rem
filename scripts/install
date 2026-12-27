@@ -1,0 +1,64 @@
+#!/bin/bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd -P)"
+apply=false
+[[ "${1:-}" == "--apply" ]] && apply=true
+
+plist_label="local.rem.sync"
+schedule_desc="every 15m (:05/:20/:35/:50) + on load"
+
+printf 'LINK: %s/.local/bin/rem -> %s/bin/rem\n' "$HOME" "$repo_root"
+printf 'LINK: %s/.agents/skills/rem -> %s/skills/rem\n' "$HOME" "$repo_root"
+printf 'LINK: %s/.claude/skills/rem -> %s/skills/rem\n' "$HOME" "$repo_root"
+printf 'INSTALL: %s/Library/LaunchAgents/%s.plist (%s)\n' "$HOME" "$plist_label" "$schedule_desc"
+
+if ! $apply; then
+  echo "Preview only. Use --apply to link and load launchd."
+  exit 0
+fi
+
+mkdir -p "$HOME/.local/bin" "$HOME/.agents/skills" "$HOME/.claude/skills" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+ln -sfn "$repo_root/bin/rem" "$HOME/.local/bin/rem"
+ln -sfn "$repo_root/skills/rem" "$HOME/.agents/skills/rem"
+ln -sfn "$repo_root/skills/rem" "$HOME/.claude/skills/rem"
+
+plist_path="$HOME/Library/LaunchAgents/$plist_label.plist"
+cat > "$plist_path" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$plist_label</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$HOME/.local/bin/rem</string>
+    <string>sync</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Minute</key><integer>5</integer></dict>
+    <dict><key>Minute</key><integer>20</integer></dict>
+    <dict><key>Minute</key><integer>35</integer></dict>
+    <dict><key>Minute</key><integer>50</integer></dict>
+  </array>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>$HOME/Library/Logs/rem-sync.log</string>
+  <key>StandardErrorPath</key>
+  <string>$HOME/Library/Logs/rem-sync.err</string>
+</dict>
+</plist>
+EOF
+
+launchctl bootout "gui/$(id -u)/$plist_label" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$plist_path"
+echo "Installed rem links and loaded $plist_label."
