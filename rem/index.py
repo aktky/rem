@@ -27,6 +27,8 @@ CREATE TABLE sessions (
     host                TEXT NOT NULL,
     harness             TEXT NOT NULL,
     session_id          TEXT NOT NULL,
+    is_side_chat        INTEGER NOT NULL,
+    parent_episode_id   TEXT,
     cwd                 TEXT,
     project_id          TEXT,
     title               TEXT NOT NULL,
@@ -41,6 +43,7 @@ CREATE TABLE sessions (
 CREATE INDEX idx_sessions_ended ON sessions(ended_at DESC);
 CREATE INDEX idx_sessions_proj_day ON sessions(project_id, local_day);
 CREATE INDEX idx_sessions_harness ON sessions(harness);
+CREATE INDEX idx_sessions_parent ON sessions(parent_episode_id);
 
 CREATE TABLE turns (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -132,8 +135,8 @@ def rebuild_index(
                     INSERT INTO sessions(
                         episode_id, host, harness, session_id, cwd, project_id,
                         title, started_at, ended_at, local_day, turn_count,
-                        last_user_text, last_assistant_text
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        last_user_text, last_assistant_text, is_side_chat, parent_episode_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         s.episode_id,
@@ -149,6 +152,8 @@ def rebuild_index(
                         len(s.turns),
                         last_user,
                         last_asst,
+                        int(s.is_side_chat),
+                        s.parent_episode_id,
                     ),
                 )
                 for t in s.turns:
@@ -233,4 +238,7 @@ def open_readonly(db_path: Path) -> sqlite3.Connection:
         raise FileNotFoundError(f"Index not found at {db_path}. Run `rem rebuild` first.")
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    if "parent_episode_id" not in {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}:
+        conn.close()
+        raise RuntimeError("The index predates side chats. Run `rem rebuild` to update it.")
     return conn

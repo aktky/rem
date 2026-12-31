@@ -14,6 +14,20 @@ It collects interactive human sessions from Claude Code, Codex, Grok CLI, and An
 
 For Antigravity, `rem` checks each transcript against its own app’s conversation database. If the database or conversation row is unavailable, `rem` retries on the next capture. Antigravity CLI also needs the `non_top_level` field to distinguish `agy -p` from an interactive session. Older CLI versions without that field leave sessions pending.
 
+## Side chats
+
+`rem recall` includes saved side chats from Antigravity Desktop, Claude Code Desktop on macOS, and ChatGPT Work (Codex). Use `--side` to search only side chats.
+
+```sh
+rem recall "retry" --side
+rem recall "retry" --side --harness agy --role user
+rem show <episode_id>
+```
+
+Each side chat has its own episode ID. `rem show` lists the parent ID on a side chat and the side chat IDs on the parent. The index skips copied Claude history, generated Codex instructions, and empty side chats.
+
+After an upgrade, run `rem sync` on each machine that holds the original chats. It appends missing links when the local app still has the required records. It leaves existing packs unchanged. Other machines can rebuild the links from the packs with `rem pull` and `rem rebuild`.
+
 ## Storage layout
 
 Object storage (for example, a private Cloudflare R2 bucket on the 10 GB free tier) holds one flat tree per machine:

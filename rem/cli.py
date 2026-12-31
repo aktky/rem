@@ -160,6 +160,13 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def _side_label(session: dict[str, Any]) -> str:
+    if not session["is_side_chat"]:
+        return ""
+    parent = session["parent_episode_id"]
+    return f" [side of {parent}]" if parent else " [side]"
+
+
 def cmd_now(args: argparse.Namespace) -> int:
     base = Path(args.home).expanduser()
     conn = open_readonly(_db_path(base))
@@ -182,7 +189,7 @@ def cmd_now(args: argparse.Namespace) -> int:
         lines.append("(no sessions found)")
     for s in res["sessions"]:
         lines.append(
-            f"- [{s['harness']}/{s['host']}] {s['ended_at'][:16]} ({s['project']}) {s['episode_id']}"
+            f"- [{s['harness']}/{s['host']}] {s['ended_at'][:16]} ({s['project']}) {s['episode_id']}{_side_label(s)}"
         )
         lines.append(f"  user: {s['last_user']}")
         if s["last_assistant"]:
@@ -203,6 +210,7 @@ def cmd_recall(args: argparse.Namespace) -> int:
             project=args.project,
             harness=args.harness,
             role=args.role,
+            side=args.side,
             limit=args.limit,
         )
     finally:
@@ -214,7 +222,7 @@ def cmd_recall(args: argparse.Namespace) -> int:
         print(wrap_rem_view("recall", f'(no matches for "{args.query}")'))
         return 0
     lines = [
-        f"- {h['day']} [{h['harness']}/{h['project']}] {h['ref']} ({h['role']}): {h['snippet']}"
+        f"- {h['day']} [{h['harness']}/{h['project']}] {h['ref']}{_side_label(h)} ({h['role']}): {h['snippet']}"
         for h in hits
     ]
     print(wrap_rem_view("recall", "\n".join(lines)))
@@ -293,8 +301,9 @@ def cmd_show(args: argparse.Namespace) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     lines = [
-        f"episode: {res['episode_id']} ({res['day']} | {res['harness']} | {res['project'] or '-'})",
+        f"episode: {res['episode_id']} ({res['day']} | {res['harness']} | {res['project'] or '-'}){_side_label(res)}",
         f"title:   {res['title']}",
+        *(f"side:    {child}" for child in res["side_chat_ids"]),
         "",
     ]
     for t in res["turns"]:
@@ -459,6 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--project", default=None)
     sp.add_argument("--harness", default=None)
     sp.add_argument("--role", choices=("user", "assistant"), default=None)
+    sp.add_argument("--side", action="store_true", help="Search only side chats")
     sp.add_argument("--limit", type=int, default=10)
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_recall)

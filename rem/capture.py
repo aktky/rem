@@ -17,6 +17,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from rem import SIDE_CHAT_LINK_LINE, claude
 from rem.projects import DEFAULT_OWNER, _make_ref
 from rem.redact import redact_text
 from rem.zstd_io import decompress_bytes, write_jsonl_zst
@@ -212,6 +213,47 @@ def _should_keep_codex_record(obj: dict[str, Any]) -> bool:
     return True
 
 
+_AGY_SIDE_QUESTION = 22
+_AGY_ID = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _agy_side_links(conn: sqlite3.Connection, columns: set[str]) -> list[tuple[str, str]]:
+    source = "AND p.source != 'CORTEX_TRAJECTORY_SOURCE_CLI'" if "source" in columns else ""
+    try:
+        return conn.execute(
+            "SELECT c.conversation_id, c.parent_id FROM conversation_parents c "
+            "JOIN conversation_summaries p ON p.conversation_id = c.parent_id "
+            f"WHERE p.nesting_depth = 0 AND COALESCE(p.parent_conversation_id, '') = '' {source}"
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+
+
+def _add_agy_side_questions(
+    app: Path, links: list[tuple[str, str]], summaries: dict[Path, dict[str, Any]]
+) -> None:
+    brain = app / "brain"
+    human: dict[str, bool] = {}
+    for cid, parent_id in links:
+        if not all(isinstance(s, str) and _AGY_ID.fullmatch(s) for s in (cid, parent_id)):
+            continue
+        parent = summaries.get(brain / parent_id)
+        if not parent or parent.get("parent_session_id") or brain / cid in summaries:
+            continue
+        db = app / "conversations" / f"{cid}.db"
+        try:
+            with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+                if conn.execute("SELECT trajectory_type FROM trajectory_meta").fetchall() != [(_AGY_SIDE_QUESTION,)]:
+                    continue
+            if parent_id not in human:
+                transcript = brain / parent_id / ".system_generated/logs/transcript.jsonl"
+                human[parent_id] = _is_agy_human_session(_iter_json_lines_file(transcript), parent)
+        except (OSError, sqlite3.Error):
+            continue
+        if human[parent_id]:
+            summaries[brain / cid] = {"cwd": parent["cwd"], "parent_session_id": parent_id}
+
+
 def _load_agy_summaries(db_paths: list[Path]) -> dict[Path, dict[str, Any]]:
     out: dict[Path, dict[str, Any]] = {}
     for db_path in db_paths:
@@ -227,10 +269,11 @@ def _load_agy_summaries(db_paths: list[Path]) -> dict[Path, dict[str, Any]]:
                     "SELECT conversation_id, title, workspace_uris, nesting_depth, parent_conversation_id, "
                     f"{flag} FROM conversation_summaries"
                 ).fetchall()
+                links = _agy_side_links(conn, columns) if db_path.parent.name == "antigravity" else []
         except sqlite3.Error:
             continue
         for cid, title, ws_raw, depth, parent_id, non_top_level in rows:
-            if non_top_level not in (0, 1):
+            if not isinstance(cid, str) or not _AGY_ID.fullmatch(cid) or non_top_level not in (0, 1):
                 continue
             ws_path: str | None = None
             if isinstance(ws_raw, str) and ws_raw.strip():
@@ -244,16 +287,17 @@ def _load_agy_summaries(db_paths: list[Path]) -> dict[Path, dict[str, Any]]:
                 except json.JSONDecodeError:
                     ws_path = ws_raw
             is_sub = bool(parent_id) or (isinstance(depth, int) and depth > 0)
-            out[db_path.parent / "brain" / str(cid)] = {
+            out[db_path.parent / "brain" / cid] = {
                 "cwd": ws_path,
                 "title": str(title) if title else None,
                 "is_subagent": is_sub,
                 "non_top_level": bool(non_top_level),
             }
+        _add_agy_side_questions(db_path.parent, links, out)
     return out
 
 
-def _is_agy_human_session(records: list[tuple[int, dict[str, Any]]], meta: dict[str, Any]) -> bool:
+def _is_agy_human_session(records: Iterable[tuple[int, dict[str, Any]]], meta: dict[str, Any]) -> bool:
     if meta.get("is_subagent") or meta.get("non_top_level"):
         return False
     cwd = meta.get("cwd") or ""
@@ -262,11 +306,15 @@ def _is_agy_human_session(records: list[tuple[int, dict[str, Any]]], meta: dict[
     for _, obj in records:
         if obj.get("type") != "USER_INPUT":
             continue
+        if meta.get("parent_session_id") and obj.get("source") != "USER_EXPLICIT":
+            continue
         content = obj.get("content")
         if not isinstance(content, str) or not content.strip():
             continue
-        if _AGY_USER_REQ_RE.search(content):
-            return True
+        if request := _AGY_USER_REQ_RE.search(content):
+            if request.group(1).strip():
+                return True
+            continue
         stripped = _AGY_SYS_MSG_RE.sub("", _AGY_META_RE.sub("", content)).strip()
         if stripped and "<SYSTEM_MESSAGE>" not in content:
             return True
@@ -318,6 +366,7 @@ def discover_live_sources(home_dir: Path | None = None) -> dict[str, list[Path]]
             if p.is_file() and not p.name.startswith("deleted_") and "/subagents/" not in p.as_posix():
                 claude_files.append(p)
 
+    desktop = home / "Library/Application Support/Claude/claude-code-sessions"
     codex_files: list[Path] = []
     for sub in (".codex/sessions", ".codex/archived_sessions"):
         cdir = home / sub
@@ -355,6 +404,7 @@ def discover_live_sources(home_dir: Path | None = None) -> dict[str, list[Path]]
 
     return {
         "claude": claude_files,
+        "claude_desktop": sorted(desktop.glob("*/*/*.json")),
         "codex": codex_files,
         "codex_db": codex_dbs,
         "grok": grok_files,
@@ -377,6 +427,22 @@ def _collect_and_advance_cursors(
     sessions_skipped = 0
     files_unchanged = 0
     seen_codex_sids: set[str] = set()
+    side_chats = state.setdefault("side_chats", {})
+
+    def _link_side(harness: str, sid: str, parent: str | None, cwd: str | None = None) -> bool:
+        key = f"{harness}:{sid}"
+        previous = side_chats.get(key, {})
+        meta = {
+            "is_side_chat": True,
+            "parent_session_id": redact_text(parent) if parent else previous.get("parent_session_id"),
+        }
+        if cwd or previous.get("cwd"):
+            meta["cwd"] = redact_text(cwd) if cwd else previous["cwd"]
+        if previous == meta:
+            return False
+        emitted.append({"h": harness, "s": sid, "n": SIDE_CHAT_LINK_LINE, "raw": {}, "meta": meta})
+        side_chats[key] = meta
+        return True
 
     def _rel(p: Path) -> str:
         try:
@@ -391,22 +457,32 @@ def _collect_and_advance_cursors(
             return True, st
         return False, st
 
+    claude_sides = claude.load_side_chats(sources.get("claude_desktop", []))
     for path in sources.get("claude", []):
         key = _rel(path)
         same, st = _unchanged(path, key)
-        if same or st.st_size == 0:
+        sid = path.stem
+        known = side_chats.get(f"claude:{sid}")
+        side = sid in claude_sides or known is not None
+        needs_link = side and (not known or (not known.get("parent_session_id") and claude_sides.get(sid)))
+        if (same and not needs_link) or st.st_size == 0:
             files_unchanged += 1
             continue
         records = list(_iter_json_lines_file(path))
-        prev_line = int((file_cursors.get(key) or {}).get("last_line", 0))
+        prev = file_cursors.get(key, {})
+        prev_line = 0 if prev.get("skip") else int(prev.get("last_line", 0))
         if not _is_claude_human_session(path, records):
             sessions_skipped += 1
             file_cursors[key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "last_line": len(records), "skip": True}
             continue
-        sid = path.stem
         added = 0
+        if side:
+            parent = claude.side_parent(records, sid, claude_sides.get(sid))
+            added += _link_side("claude", sid, parent)
         for line_no, obj in records:
             if line_no <= prev_line or not _should_keep_claude_record(obj):
+                continue
+            if side and obj.get("sessionId") and obj["sessionId"] != sid:
                 continue
             emitted.append(
                 {
@@ -435,7 +511,8 @@ def _collect_and_advance_cursors(
         is_human, detected_sid = _is_codex_human_session(records)
         sid = detected_sid or path.stem.removesuffix(".jsonl")
         seen_codex_sids.add(sid)
-        prev_line = int((file_cursors.get(key) or {}).get("last_line", 0))
+        prev = file_cursors.get(key, {})
+        prev_line = 0 if prev.get("skip") else int(prev.get("last_line", 0))
         if not is_human:
             sessions_skipped += 1
             file_cursors[key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "last_line": len(records), "sid": sid, "skip": True}
@@ -463,27 +540,38 @@ def _collect_and_advance_cursors(
             continue
         key = _rel(db_path)
         same, st = _unchanged(db_path, key)
-        if same:
+        if same and not db_cursors:
             files_unchanged += 1
             continue
         state_meta: dict[str, dict[str, Any]] = {}
         for sdb in sorted(db_path.parent.glob("state_*.sqlite")):
             try:
-                sconn = sqlite3.connect(f"file:{sdb}?mode=ro", uri=True)
-                for tid, orig, src, cwd, title, cat, uat in sconn.execute(
-                    "SELECT id, originator, source, cwd, title, created_at, updated_at FROM threads"
-                ):
-                    state_meta[str(tid)] = {
-                        "orig": str(orig or ""),
-                        "src": str(src or ""),
-                        "cwd": str(cwd) if cwd else None,
-                        "title": str(title) if title else None,
-                        "created_at": cat,
-                        "updated_at": uat,
-                    }
-                sconn.close()
+                with closing(sqlite3.connect(f"file:{sdb}?mode=ro", uri=True)) as sconn:
+                    columns = {row[1] for row in sconn.execute("PRAGMA table_info(threads)")}
+                    parent_col = "attached_thread_parent_id" if "attached_thread_parent_id" in columns else "NULL"
+                    for tid, orig, src, cwd, title, cat, uat, parent in sconn.execute(
+                        f"SELECT id, originator, source, cwd, title, created_at, updated_at, {parent_col} FROM threads"
+                    ):
+                        state_meta[str(tid)] = {
+                            "orig": str(orig or ""),
+                            "src": str(src or ""),
+                            "cwd": str(cwd) if cwd else None,
+                            "title": str(title) if title else None,
+                            "created_at": cat,
+                            "updated_at": uat,
+                            "parent": parent if isinstance(parent, str) and parent != tid else None,
+                        }
             except sqlite3.Error:
                 continue
+        linked = set()
+        for tid in sorted(db_cursors.keys() - seen_codex_sids):
+            sm = state_meta.get(tid, {})
+            if sm.get("parent") and _link_side("codex_db", tid, sm["parent"]):
+                linked.add(tid)
+        sessions_captured += len(linked)
+        if same:
+            files_unchanged += 1
+            continue
         try:
             hconn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
             rows = hconn.execute(
@@ -510,6 +598,8 @@ def _collect_and_advance_cursors(
             if not has_user:
                 sessions_skipped += 1
                 continue
+            if not prev_n and sm.get("parent"):
+                _link_side("codex_db", tid, sm["parent"])
             added = 0
             for idx, (cms, itype, ijson) in enumerate(items, start=1):
                 if idx <= prev_n:
@@ -538,7 +628,7 @@ def _collect_and_advance_cursors(
                 emitted.append(rec)
                 added += 1
             if added:
-                sessions_captured += 1
+                sessions_captured += int(tid not in linked)
                 db_cursors[tid] = len(items)
         file_cursors[key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size}
 
@@ -604,20 +694,27 @@ def _collect_and_advance_cursors(
     for path in sources.get("agy", []):
         key = _rel(path)
         same, st = _unchanged(path, key)
-        if same or st.st_size == 0:
-            files_unchanged += 1
-            continue
         conversation_dir = path.parents[2]
         meta = agy_summaries.get(conversation_dir)
         if meta is None:
             continue
+        sid = conversation_dir.name
+        parent = meta.get("parent_session_id")
+        known = side_chats.get(f"agy:{sid}", {})
+        needs_link = parent and (
+            known.get("parent_session_id") != parent or (meta.get("cwd") and not known.get("cwd"))
+        )
+        if (same and not needs_link) or st.st_size == 0:
+            files_unchanged += 1
+            continue
         records = list(_iter_json_lines_file(path))
         if not _is_agy_human_session(records, meta):
             sessions_skipped += 1
-            file_cursors[key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "skip": True}
+            if not parent:
+                file_cursors[key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "skip": True}
             continue
         prev_line = int((file_cursors.get(key) or {}).get("last_line", 0))
-        added = 0
+        added = int(_link_side("agy", sid, parent, meta.get("cwd"))) if parent else 0
         for line_no, obj in records:
             if line_no <= prev_line:
                 continue
@@ -628,7 +725,7 @@ def _collect_and_advance_cursors(
                 "src": key,
                 "raw": sanitize_raw_obj(obj, tool_cap_bytes=tool_cap_bytes),
             }
-            if added == 0 and prev_line == 0:
+            if not parent and added == 0 and prev_line == 0:
                 rec["meta"] = {
                     "cwd": meta.get("cwd"),
                     "title": redact_text(meta["title"]) if meta.get("title") else None,

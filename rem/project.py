@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from rem import SIDE_CHAT_LINK_LINE, codex
 from rem.projects import DEFAULT_OWNER, resolve_project_from_path
 from rem.zstd_io import iter_jsonl_zst
 
@@ -81,6 +82,8 @@ class ProjectedSession:
     local_day: str
     turns: tuple[ProjectedTurn, ...]
     file_events: tuple[FileEvent, ...]
+    is_side_chat: bool
+    parent_episode_id: str | None
 
 
 def _parse_dt(val: str | int | float | None, fallback_iso: str) -> datetime.datetime:
@@ -166,9 +169,14 @@ def _project_session_records(
     file_events: list[FileEvent] = []
 
     norm_harness = "codex" if harness == "codex_db" else harness
+    parent_id = None
+    side = False
 
     for line_no, obj, meta in records:
         if meta:
+            if meta.get("is_side_chat"):
+                side = True
+                parent_id = meta.get("parent_session_id")
             if not cwd and isinstance(meta.get("cwd"), str):
                 cwd = meta["cwd"]
             if not explicit_title and isinstance(meta.get("title"), str):
@@ -179,11 +187,19 @@ def _project_session_records(
                 fallback_end = meta["updated_at"]
 
         if harness == "claude":
+            if side and obj.get("sessionId") and obj["sessionId"] != session_id:
+                continue
             if not cwd and isinstance(obj.get("cwd"), str):
                 cwd = obj["cwd"]
             rtype = obj.get("type")
             ts = obj.get("timestamp") if isinstance(obj.get("timestamp"), str) else None
             if rtype == "user" and obj.get("isMeta") is not True:
+                origin = obj.get("origin")
+                if (
+                    side and obj.get("queueTranscriptOnly")
+                    and isinstance(origin, dict) and origin.get("kind") == "task-notification"
+                ):
+                    continue
                 msg = obj.get("message") or {}
                 content = msg.get("content") if isinstance(msg, dict) else None
                 parts: list[str] = []
@@ -223,6 +239,9 @@ def _project_session_records(
             if not isinstance(payload, dict):
                 continue
             if rtype in ("session_meta", "turn_context"):
+                if rtype == "session_meta" and (parent := codex.side_parent(payload)):
+                    side = True
+                    parent_id = parent
                 if not cwd and isinstance(payload.get("cwd"), str):
                     cwd = payload["cwd"]
                 if rtype == "session_meta" and isinstance(payload.get("timestamp"), str):
@@ -232,6 +251,8 @@ def _project_session_records(
                 if ptype == "message":
                     role = payload.get("role")
                     if role not in ("user", "assistant"):
+                        continue
+                    if parent_id and codex.is_side_instruction(payload, parent_id):
                         continue
                     content = payload.get("content")
                     parts = []
@@ -316,6 +337,8 @@ def _project_session_records(
             if not isinstance(content, str) or not content.strip():
                 continue
             if rtype == "USER_INPUT":
+                if side and obj.get("source") != "USER_EXPLICIT":
+                    continue
                 m = _AGY_USER_REQ_RE.search(content)
                 if m:
                     user_text = m.group(1)
@@ -401,6 +424,8 @@ def _project_session_records(
         local_day=start_dt.astimezone(LOCAL_TZ).date().isoformat(),
         turns=tuple(merged),
         file_events=tuple(file_events),
+        is_side_chat=side,
+        parent_episode_id=f"{host}:{norm_harness}:{parent_id}" if parent_id else None,
     )
 
 
@@ -441,11 +466,15 @@ def project_sot_directory(
                 continue
             meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else None
             bucket = grouped.setdefault((host, harness, sid), {})
-            if line_no not in bucket or (meta is not None and bucket[line_no][1] is None):
+            if line_no == SIDE_CHAT_LINK_LINE or line_no not in bucket or (meta is not None and bucket[line_no][1] is None):
                 bucket[line_no] = (raw, meta, created_at)
 
-    sessions: list[ProjectedSession] = []
+    sessions: dict[str, ProjectedSession] = {}
     for (host, harness, sid), by_line in sorted(grouped.items()):
+        if harness == "codex":
+            link = grouped.get((host, "codex_db", sid), {}).get(SIDE_CHAT_LINK_LINE)
+            if link:
+                by_line.setdefault(SIDE_CHAT_LINK_LINE, link)
         ordered = [(ln, val[0], val[1]) for ln, val in sorted(by_line.items())]
         pack_ts = next(iter(by_line.values()))[2]
         sess = _project_session_records(
@@ -456,7 +485,16 @@ def project_sot_directory(
             pack_created_at=pack_ts,
             primary_owner=primary_owner,
         )
-        if sess is not None:
-            sessions.append(sess)
+        if sess is None:
+            continue
+        existing = sessions.get(sess.episode_id)
+        if existing is None:
+            sessions[sess.episode_id] = sess
+        elif len(sess.turns) > len(existing.turns):
+            sessions[sess.episode_id] = dataclasses.replace(
+                sess,
+                is_side_chat=existing.is_side_chat or sess.is_side_chat,
+                parent_episode_id=existing.parent_episode_id or sess.parent_episode_id,
+            )
 
-    return sessions, repo_snapshots, len(pack_paths)
+    return list(sessions.values()), repo_snapshots, len(pack_paths)

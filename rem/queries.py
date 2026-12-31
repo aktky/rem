@@ -52,6 +52,7 @@ def query_recall(
     project: str | None = None,
     harness: str | None = None,
     role: str | None = None,
+    side: bool = False,
     limit: int = 10,
 ) -> list[dict[str, Any]]:
     """Exact substring search using trigram FTS5 (detail='none') + LIKE verification + 1-2 char fallback."""
@@ -63,23 +64,15 @@ def query_recall(
     where: list[str] = []
     params: list[Any] = []
 
+    base_sql = (
+        "SELECT t.episode_id, t.turn_index, t.role, t.timestamp, t.text, "
+        "s.harness, s.project_id, s.local_day, s.title, s.is_side_chat, s.parent_episode_id "
+        "FROM turns t JOIN sessions s ON s.episode_id = t.episode_id "
+    )
     if fts_parts:
-        base_sql = (
-            "SELECT t.episode_id, t.turn_index, t.role, t.timestamp, t.text, "
-            "s.harness, s.project_id, s.local_day, s.title "
-            "FROM turns_fts f "
-            "JOIN turns t ON t.id = f.rowid "
-            "JOIN sessions s ON s.episode_id = t.episode_id "
-        )
+        base_sql += "JOIN turns_fts ON turns_fts.rowid = t.id "
         where.append("turns_fts MATCH ?")
         params.append(" AND ".join(fts_parts))
-    else:
-        base_sql = (
-            "SELECT t.episode_id, t.turn_index, t.role, t.timestamp, t.text, "
-            "s.harness, s.project_id, s.local_day, s.title "
-            "FROM turns t "
-            "JOIN sessions s ON s.episode_id = t.episode_id "
-        )
 
     for tok in tokens:
         where.append("LOWER(t.text) LIKE ? ESCAPE '\\'")
@@ -94,6 +87,8 @@ def query_recall(
     if role:
         where.append("t.role = ?")
         params.append(role)
+    if side:
+        where.append("s.is_side_chat = 1")
 
     sql = base_sql + "WHERE " + " AND ".join(where) + " ORDER BY s.ended_at DESC, t.turn_index DESC LIMIT ?"
     params.append(limit)
@@ -109,6 +104,8 @@ def query_recall(
             "project": r["project_id"] or "-",
             "role": r["role"],
             "title": r["title"],
+            "is_side_chat": bool(r["is_side_chat"]),
+            "parent_episode_id": r["parent_episode_id"],
             "snippet": _snippet(r["text"], tokens[0]),
         }
         for r in rows
@@ -163,6 +160,8 @@ def query_now(
                 "project": r["project_id"] or "-",
                 "ended_at": r["ended_at"],
                 "turns": r["turn_count"],
+                "is_side_chat": bool(r["is_side_chat"]),
+                "parent_episode_id": r["parent_episode_id"],
                 "title": r["title"],
                 "last_user": _snippet(r["last_user_text"], max_len=180),
                 "last_assistant": _snippet(r["last_assistant_text"], max_len=180),
@@ -336,8 +335,15 @@ def query_show(
         params.append(end_turn)
     sql += "ORDER BY turn_index"
     turns = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    children = conn.execute(
+        "SELECT episode_id FROM sessions WHERE parent_episode_id = ? ORDER BY started_at, episode_id",
+        (sess["episode_id"],),
+    )
     return {
         "episode_id": sess["episode_id"],
+        "is_side_chat": bool(sess["is_side_chat"]),
+        "parent_episode_id": sess["parent_episode_id"],
+        "side_chat_ids": [r["episode_id"] for r in children],
         "harness": sess["harness"],
         "project": sess["project_id"],
         "day": sess["local_day"],

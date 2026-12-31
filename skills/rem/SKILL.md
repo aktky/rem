@@ -10,6 +10,7 @@ Query past human sessions across `claude`, `codex`, `grok`, and `agy` via CLI. O
 - Project brief (recent handoff and compiled decisions or rejected approaches): `rem brief --cwd "$PWD"`
 - Recent cross-agent handoff: `rem now --cwd "$PWD"`
 - Full-text search (supports 1-2 character CJK and ASCII): `rem recall "<query>"`
+- Search saved side chats with `rem recall "<query>" --side`. Follow the parent or child episode IDs with `rem show <episode_id>`.
 - File provenance (conversations and commits behind a file): `rem why <path>`
 - Project activity overview: `rem status`
 - Verbatim session turns: `rem show <episode_id> --turns 0-20`

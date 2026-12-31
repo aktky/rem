@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import io
 import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 
 from rem.capture import DEFAULT_TOOL_CAP_BYTES, run_capture, sanitize_raw_obj
+from rem.cli import main
 from rem.index import open_readonly, rebuild_index
 from rem.memory import build_brief, compare_recipes, compile_memory, select_candidates
 from rem.queries import query_now, query_recall, query_show, query_status, query_why, wrap_rem_view
@@ -102,6 +105,110 @@ class RemTests(unittest.TestCase):
         db.execute("ALTER TABLE unavailable RENAME TO conversation_summaries")
         self.assertEqual([(r["s"], r["n"]) for r in self._capture_rows()], [("interactive", 2)])
         self.assertEqual(self._capture_rows(), [])
+
+    def test_claude_backfill_and_search_on_another_host(self) -> None:
+        project = self.fake_home / ".claude/projects/repo"
+        main_turn = {"type": "user", "sessionId": "main", "message": {"content": "設計 parentonly"}}
+        self._write_lines(project / "main.jsonl", [main_turn])
+        self._write_lines(project / "empty.jsonl", [main_turn])
+        self._write_lines(project / "child.jsonl", [
+            main_turn,
+            {"type": "user", "sessionId": "child", "queueTranscriptOnly": True,
+             "origin": {"kind": "task-notification"}, "message": {"content": "automaticnotification"}},
+            {"type": "user", "sessionId": "child", "message": {"content": "設計 sidequestion"}},
+            {"type": "assistant", "sessionId": "child", "message": {"content": [{"type": "text", "text": "answer"}]}},
+        ])
+        self._capture_rows()
+        old = next(self.sot_dir.rglob("*.jsonl.zst"))
+        before = old.read_bytes()
+        catalog = self.fake_home / "Library/Application Support/Claude/claude-code-sessions/team/user"
+        catalog.mkdir(parents=True)
+        for sid in ("child", "empty"):
+            (catalog / f"{sid}.json").write_text(json.dumps({
+                "cliSessionId": sid, "spawnedFrom": {"btw": True, "sideSession": True, "userFork": True}
+            }))
+        self.assertEqual([r["n"] for r in self._capture_rows()], [0, 0])
+        self.assertEqual(old.read_bytes(), before)
+        self.assertEqual(self._capture_rows(), [])
+        push_sot(sot_dir=self.sot_dir, state_dir=self.state_dir, remote=str(self.remote_dir), host="laptop")
+        other = self.root / "second"
+        pull_sot(sot_dir=other / "sot", remote=str(self.remote_dir))
+        index = other / "cache/index.sqlite"
+        rebuild_index(sot_dir=other / "sot", db_path=index)
+        with closing(open_readonly(index)) as conn:
+            self.assertEqual(len(query_recall(conn, "設計")), 2)
+            self.assertEqual(len(query_recall(conn, "parentonly")), 1)
+            self.assertEqual(query_recall(conn, "automaticnotification"), [])
+            self.assertIsNone(query_show(conn, "laptop:claude:empty"))
+            parent = query_show(conn, "laptop:claude:main")
+            self.assertEqual(parent["side_chat_ids"], ["laptop:claude:child"])
+            child = query_show(conn, parent["side_chat_ids"][0])
+            self.assertEqual(child["parent_episode_id"], parent["episode_id"])
+            self.assertEqual([t["text"] for t in child["turns"]], ["設計 sidequestion", "answer"])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            main(["--home", str(other), "recall", "設計", "--side", "--json"])
+        hit, = json.loads(out.getvalue())["hits"]
+        self.assertEqual(hit["title"], "設計 sidequestion")
+        self.assertTrue(hit["is_side_chat"])
+        self.assertEqual(hit["parent_episode_id"], "laptop:claude:main")
+
+    def test_codex_ignores_empty_side_until_a_user_message_arrives(self) -> None:
+        folder = self.fake_home / ".codex/sessions"
+        meta = {"type": "session_meta", "payload": {"id": "child", "attached_thread": True, "forked_from_id": "main"}}
+        text = 'Side conversation boundary.\nParent chat: {"threadId":"main"}\nauthorization in this side conversation.'
+        system = {"type": "response_item", "payload": {
+            "role": "user", "type": "message",
+            "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["unknown"]},
+            "content": [{"type": "input_text", "text": text}],
+        }}
+        path = self._write_lines(folder / "child.jsonl", [meta])
+        self.assertEqual(self._capture_rows(), [])
+        self._write_lines(path, [meta, system])
+        self._capture_rows()
+        rebuild_index(sot_dir=self.sot_dir, db_path=self.db_path)
+        with closing(open_readonly(self.db_path)) as conn:
+            self.assertIsNone(query_show(conn, "child"))
+        user = {"type": "response_item", "payload": {"role": "user", "type": "message", "content": "realquestion"}}
+        self._write_lines(path, [meta, system, user])
+        self._capture_rows()
+        rebuild_index(sot_dir=self.sot_dir, db_path=self.db_path)
+        with closing(open_readonly(self.db_path)) as conn:
+            self.assertEqual(query_recall(conn, "boundary"), [])
+            hit, = query_recall(conn, "realquestion", side=True)
+            self.assertEqual(hit["title"], "realquestion")
+            self.assertEqual(hit["parent_episode_id"], "laptop:codex:main")
+
+    def test_codex_database_only_side_discovery_after_history_capture(self) -> None:
+        folder = self.fake_home / ".codex"
+        folder.mkdir()
+        with closing(sqlite3.connect(folder / "thread_history_1.sqlite", isolation_level=None)) as db:
+            db.execute("CREATE TABLE thread_items(thread_id, created_at_ms, item_type, item_json, rollout_ordinal)")
+            db.execute("INSERT INTO thread_items VALUES ('side', 1000, 'userMessage', ?, 1)",
+                       (json.dumps({"content": "databasequestion"}),))
+        with closing(sqlite3.connect(folder / "state_5.sqlite", isolation_level=None)) as db:
+            db.execute("CREATE TABLE threads(id, originator, source, cwd, title, created_at, updated_at)")
+            db.execute("INSERT INTO threads VALUES ('side', 'desktop', 'vscode', null, null, 1, 1)")
+            self.assertEqual([r["n"] for r in self._capture_rows()], [1])
+            db.execute("ALTER TABLE threads ADD COLUMN attached_thread_parent_id TEXT")
+            db.execute("UPDATE threads SET attached_thread_parent_id = 'main'")
+        self.assertEqual([r["n"] for r in self._capture_rows()], [0])
+        self.assertEqual(self._capture_rows(), [])
+        rebuild_index(sot_dir=self.sot_dir, db_path=self.db_path)
+        with closing(open_readonly(self.db_path)) as conn:
+            hit, = query_recall(conn, "databasequestion", side=True)
+            self.assertEqual(hit["parent_episode_id"], "laptop:codex:main")
+        self._write_lines(folder / "sessions/side.jsonl", [
+            {"type": "session_meta", "payload": {"id": "side"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "databasequestion"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "lateranswer"}},
+        ])
+        self._capture_rows()
+        rebuild_index(sot_dir=self.sot_dir, db_path=self.db_path)
+        with closing(open_readonly(self.db_path)) as conn:
+            self.assertEqual(len(query_recall(conn, "databasequestion")), 1)
+            hit, = query_recall(conn, "lateranswer", side=True)
+            self.assertEqual(hit["parent_episode_id"], "laptop:codex:main")
 
     def test_sanitizer_lifts_media_opaque_and_caps_tool_only(self) -> None:
         long_user = "a" * 25000
