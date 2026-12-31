@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import subprocess
 import urllib.parse
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -211,21 +212,26 @@ def _should_keep_codex_record(obj: dict[str, Any]) -> bool:
     return True
 
 
-def _load_agy_summaries(db_paths: list[Path]) -> dict[str, dict[str, Any]]:
-    out: dict[str, dict[str, Any]] = {}
+def _load_agy_summaries(db_paths: list[Path]) -> dict[Path, dict[str, Any]]:
+    out: dict[Path, dict[str, Any]] = {}
     for db_path in db_paths:
         if not db_path.is_file():
             continue
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            rows = conn.execute(
-                "SELECT conversation_id, title, workspace_uris, nesting_depth, parent_conversation_id "
-                "FROM conversation_summaries"
-            ).fetchall()
-            conn.close()
+            with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(conversation_summaries)")}
+                if "non_top_level" not in columns and db_path.parent.name == "antigravity-cli":
+                    continue
+                flag = "non_top_level" if "non_top_level" in columns else "0"
+                rows = conn.execute(
+                    "SELECT conversation_id, title, workspace_uris, nesting_depth, parent_conversation_id, "
+                    f"{flag} FROM conversation_summaries"
+                ).fetchall()
         except sqlite3.Error:
             continue
-        for cid, title, ws_raw, depth, parent_id in rows:
+        for cid, title, ws_raw, depth, parent_id, non_top_level in rows:
+            if non_top_level not in (0, 1):
+                continue
             ws_path: str | None = None
             if isinstance(ws_raw, str) and ws_raw.strip():
                 try:
@@ -238,18 +244,19 @@ def _load_agy_summaries(db_paths: list[Path]) -> dict[str, dict[str, Any]]:
                 except json.JSONDecodeError:
                     ws_path = ws_raw
             is_sub = bool(parent_id) or (isinstance(depth, int) and depth > 0)
-            out[str(cid)] = {
+            out[db_path.parent / "brain" / str(cid)] = {
                 "cwd": ws_path,
                 "title": str(title) if title else None,
                 "is_subagent": is_sub,
+                "non_top_level": bool(non_top_level),
             }
     return out
 
 
-def _is_agy_human_session(records: list[tuple[int, dict[str, Any]]], meta: dict[str, Any] | None) -> bool:
-    if meta and meta.get("is_subagent"):
+def _is_agy_human_session(records: list[tuple[int, dict[str, Any]]], meta: dict[str, Any]) -> bool:
+    if meta.get("is_subagent") or meta.get("non_top_level"):
         return False
-    cwd = (meta or {}).get("cwd") or ""
+    cwd = meta.get("cwd") or ""
     if cwd.startswith(("/private/var/folders/", "/var/folders/", "/tmp/agy-")):
         return False
     for _, obj in records:
@@ -600,11 +607,10 @@ def _collect_and_advance_cursors(
         if same or st.st_size == 0:
             files_unchanged += 1
             continue
-        try:
-            conv_id = path.parents[2].name
-        except IndexError:
-            conv_id = path.stem
-        meta = agy_summaries.get(conv_id)
+        conversation_dir = path.parents[2]
+        meta = agy_summaries.get(conversation_dir)
+        if meta is None:
+            continue
         records = list(_iter_json_lines_file(path))
         if not _is_agy_human_session(records, meta):
             sessions_skipped += 1
@@ -617,12 +623,12 @@ def _collect_and_advance_cursors(
                 continue
             rec = {
                 "h": "agy",
-                "s": conv_id,
+                "s": conversation_dir.name,
                 "n": line_no,
                 "src": key,
                 "raw": sanitize_raw_obj(obj, tool_cap_bytes=tool_cap_bytes),
             }
-            if added == 0 and prev_line == 0 and meta:
+            if added == 0 and prev_line == 0:
                 rec["meta"] = {
                     "cwd": meta.get("cwd"),
                     "title": redact_text(meta["title"]) if meta.get("title") else None,

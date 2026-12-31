@@ -11,12 +11,13 @@ from rem.index import open_readonly, rebuild_index
 from rem.memory import build_brief, compare_recipes, compile_memory, select_candidates
 from rem.queries import query_now, query_recall, query_show, query_status, query_why, wrap_rem_view
 from rem.sync import pull_sot, push_sot
-from rem.zstd_io import write_jsonl_zst
+from rem.zstd_io import iter_jsonl_zst, write_jsonl_zst
 
 
 class RemTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.fake_home = self.root / "home"
         self.sot_dir = self.root / "rem" / "sot"
@@ -25,9 +26,6 @@ class RemTests(unittest.TestCase):
         self.remote_dir = self.root / "r2_remote"
         self.fake_home.mkdir(parents=True)
 
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
-
     def _write_lines(self, path: Path, objs: list[dict]) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
@@ -35,6 +33,75 @@ class RemTests(unittest.TestCase):
             encoding="utf-8",
         )
         return path
+
+    def _agy_transcript(self, cid: str) -> Path:
+        return self._write_lines(
+            self.fake_home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs/transcript.jsonl",
+            [{"type": "USER_INPUT", "content": f"<USER_REQUEST>{cid}</USER_REQUEST>"}],
+        )
+
+    def _agy_db(self, app: str) -> sqlite3.Connection:
+        path = self.fake_home / ".gemini" / app / "conversation_summaries.db"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path, isolation_level=None)
+        self.addCleanup(db.close)
+        db.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, "
+            "workspace_uris TEXT, nesting_depth INTEGER, parent_conversation_id TEXT)"
+        )
+        return db
+
+    def _capture_rows(self) -> list[dict]:
+        cap = run_capture(
+            sot_dir=self.sot_dir,
+            state_dir=self.state_dir,
+            home_dir=self.fake_home,
+            host="laptop",
+            include_repos=False,
+        )
+        if not cap.pack_path:
+            return []
+        return [r for r in iter_jsonl_zst(Path(cap.pack_path)) if "raw" in r]
+
+    def test_agy_print_is_excluded_even_with_a_matching_legacy_summary(self) -> None:
+        for cid in ("orphan", "interactive", "print", "child"):
+            self._agy_transcript(cid)
+        cwd = json.dumps(["file:///Users/alice/src/project"])
+        cli = self._agy_db("antigravity-cli")
+        cli.execute("ALTER TABLE conversation_summaries ADD COLUMN non_top_level NUMERIC")
+        cli.executemany(
+            "INSERT INTO conversation_summaries VALUES (?, '', ?, 0, ?, ?)",
+            [("interactive", cwd, "", 0), ("print", cwd, "", 1), ("child", cwd, "interactive", 0)],
+        )
+        legacy = self._agy_db("antigravity")
+        legacy.execute("INSERT INTO conversation_summaries VALUES ('print', '', ?, 0, '')", (cwd,))
+
+        rows = self._capture_rows()
+        self.assertEqual([r["s"] for r in rows], ["interactive"])
+        self.assertEqual(rows[0]["meta"]["cwd"], "/Users/alice/src/project")
+        self.assertEqual(self._capture_rows(), [])
+
+    def test_agy_waits_for_cli_metadata_without_advancing_the_transcript(self) -> None:
+        path = self._agy_transcript("interactive")
+        self._agy_transcript("print")
+        self.assertEqual(self._capture_rows(), [])
+        db = self._agy_db("antigravity-cli")
+        db.execute("INSERT INTO conversation_summaries VALUES ('print', '', '[]', 0, '')")
+        self.assertEqual(self._capture_rows(), [])
+        db.execute("ALTER TABLE conversation_summaries ADD COLUMN non_top_level NUMERIC")
+        self.assertEqual(self._capture_rows(), [])
+        db.execute("UPDATE conversation_summaries SET non_top_level = 1")
+        self.assertEqual(self._capture_rows(), [])
+        db.execute("INSERT INTO conversation_summaries VALUES ('interactive', '', '[]', 0, '', 0)")
+        self.assertEqual([(r["s"], r["n"]) for r in self._capture_rows()], [("interactive", 1)])
+
+        with path.open("a") as transcript:
+            transcript.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "done"}) + "\n")
+        db.execute("ALTER TABLE conversation_summaries RENAME TO unavailable")
+        self.assertEqual(self._capture_rows(), [])
+        db.execute("ALTER TABLE unavailable RENAME TO conversation_summaries")
+        self.assertEqual([(r["s"], r["n"]) for r in self._capture_rows()], [("interactive", 2)])
+        self.assertEqual(self._capture_rows(), [])
 
     def test_sanitizer_lifts_media_opaque_and_caps_tool_only(self) -> None:
         long_user = "a" * 25000
@@ -170,12 +237,7 @@ class RemTests(unittest.TestCase):
         self._write_lines(g_hl / "chat_history.jsonl", [{"type": "user", "content": "grok_headless_skip"}])
         (g_hl / "summary.json").write_text(json.dumps({"session_kind": "headless"}))
 
-        agy_db = self.fake_home / ".gemini/antigravity/conversation_summaries.db"
-        agy_db.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(agy_db))
-        conn.execute(
-            "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, nesting_depth INTEGER, parent_conversation_id TEXT)"
-        )
+        conn = self._agy_db("antigravity")
         conn.execute(
             "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
             ("conv-human", "R2 Layout", json.dumps(["file:///Users/alice/src/github.com/alice/rem"]), 0, None),
@@ -184,8 +246,6 @@ class RemTests(unittest.TestCase):
             "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
             ("conv-sub", "Sub", json.dumps(["file:///Users/alice/src/github.com/alice/rem"]), 1, "conv-human"),
         )
-        conn.commit()
-        conn.close()
 
         self._write_lines(
             self.fake_home / ".gemini/antigravity/brain/conv-human/.system_generated/logs/transcript.jsonl",

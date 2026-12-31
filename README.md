@@ -8,9 +8,11 @@ It collects interactive human sessions from Claude Code, Codex, Grok CLI, and An
 
 `rem` separates permanent source data from derived memory.
 
-1. **Immutable source of truth in object storage.** Each machine appends human-only session packs under `<host>/<YYYY>/<MM>/<timestamp>-<seq>.jsonl.zst`. Subagent and headless runs (`claude -p`, `codex exec`, `grok -p`) are excluded. Each record keeps the original JSON line from the coding agent, except that base64 media, opaque encrypted reasoning blobs, and tool outputs larger than 8 KB are replaced with size and SHA-256 summaries. Human user messages are never truncated. Known secret patterns are redacted before write, and `rclone crypt` encrypts file contents before upload.
+1. **Immutable source of truth in object storage.** Each machine appends human-only session packs under `<host>/<YYYY>/<MM>/<timestamp>-<seq>.jsonl.zst`. Subagent and headless runs (`claude -p`, `codex exec`, `grok -p`, `agy -p`) are excluded. Each record keeps the original JSON line from the coding agent, except that base64 media, opaque encrypted reasoning blobs, and tool outputs larger than 8 KB are replaced with size and SHA-256 summaries. Human user messages are never truncated. Known secret patterns are redacted before write, and `rclone crypt` encrypts file contents before upload.
 2. **Disposable local memory.** Everything under `~/.local/share/rem/cache/` and `~/.local/share/rem/views/` can be deleted and rebuilt from the log packs. Agent-specific parsing lives in the local projection layer, so parser fixes apply to all historical logs on the next `rem rebuild`.
 3. **No self-reinforcement.** Every CLI query wraps its output in `<rem-view>` tags. The local projection strips `<rem-view>` blocks before indexing so past memory outputs do not re-enter search or future memory compilation.
+
+For Antigravity, `rem` checks each transcript against its own app’s conversation database. If the database or conversation row is unavailable, `rem` retries on the next capture. Antigravity CLI also needs the `non_top_level` field to distinguish `agy -p` from an interactive session. Older CLI versions without that field leave sessions pending.
 
 ## Storage layout
 
